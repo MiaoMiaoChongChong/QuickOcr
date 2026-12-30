@@ -1,6 +1,7 @@
 package com.zcode.quickocr
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -19,16 +20,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var swBall: SwitchCompat
     private lateinit var swNotif: SwitchCompat
+    private lateinit var swHideRecents: SwitchCompat
     private lateinit var swLineBreak: SwitchCompat
     private lateinit var swHighRes: SwitchCompat
 
@@ -57,8 +56,9 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            Prefs.setNotifEnabled(this, granted)
             if (!granted) {
-                Toast.makeText(this, "未授予通知权限，通知栏入口可能无法显示", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "未授予通知权限，通知栏入口已关闭", Toast.LENGTH_SHORT).show()
             }
             EntryCoordinator.sync(this)
             refreshUi()
@@ -66,12 +66,9 @@ class MainActivity : AppCompatActivity() {
 
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-            if (r.resultCode == RESULT_OK && r.data != null) {
-                ProjectionHolder.resultCode = r.resultCode
-                ProjectionHolder.resultData = r.data
-                BallService.startWithToken(this, r.resultCode, r.data!!, capture = false)
-                Toast.makeText(this, "录屏授权成功，点悬浮球/通知栏/磁贴即可截屏", Toast.LENGTH_SHORT).show()
-                statusText.postDelayed({ refreshUi() }, 900)
+            val data = r.data
+            if (r.resultCode == RESULT_OK && data != null) {
+                BallService.startWithToken(this, r.resultCode, data)
             } else {
                 Toast.makeText(this, "未授予录屏权限", Toast.LENGTH_SHORT).show()
                 refreshUi()
@@ -92,6 +89,7 @@ class MainActivity : AppCompatActivity() {
         badgeTile = findViewById(R.id.badgeTile)
         swBall = findViewById(R.id.swBall)
         swNotif = findViewById(R.id.swNotif)
+        swHideRecents = findViewById(R.id.swHideRecents)
         swLineBreak = findViewById(R.id.swLineBreak)
         swHighRes = findViewById(R.id.swHighRes)
         cardHistorySection = findViewById(R.id.cardHistorySection)
@@ -107,15 +105,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.rowA11y).setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                Toast.makeText(
-                    this,
-                    "找到「OCR快照」并开启；若提示受限，先到应用信息 → 高级设置 → 允许受限制的设置",
-                    Toast.LENGTH_LONG
-                ).show()
-            } catch (_: Exception) {
-                Toast.makeText(this, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+            if (Prefs.a11yDisclosureAccepted(this)) {
+                openAccessibilitySettings()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.a11y_disclosure_title)
+                    .setMessage(R.string.a11y_disclosure_message)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.a11y_disclosure_continue) { _, _ ->
+                        Prefs.setA11yDisclosureAccepted(this, true)
+                        if (OcrA11yService.isEnabled(this)) {
+                            EntryCoordinator.sync(this)
+                            refreshUi()
+                        } else {
+                            openAccessibilitySettings()
+                        }
+                    }
+                    .show()
             }
         }
 
@@ -161,6 +167,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        findViewById<View>(R.id.rowHideRecents).setOnClickListener {
+            swHideRecents.toggle()
+        }
+        swHideRecents.setOnCheckedChangeListener { _, checked ->
+            if (bindingUi) return@setOnCheckedChangeListener
+            Prefs.setHideFromRecents(this, checked)
+            applyRecentsVisibility(checked)
+        }
+
         findViewById<View>(R.id.rowLineBreak).setOnClickListener {
             swLineBreak.toggle()
         }
@@ -180,35 +195,38 @@ class MainActivity : AppCompatActivity() {
                 if (checked) "已切换为 1080p 高精度模式" else "已切换为 720p 标准速度模式",
                 Toast.LENGTH_SHORT
             ).show()
-            lifecycleScope.launch {
-                try {
-                    withContext(Dispatchers.Default) { OcrEngine.ensureInit(applicationContext) }
-                } catch (_: Exception) {}
-            }
         }
 
         findViewById<View>(R.id.btnClearHistory).setOnClickListener {
             OcrHistory.clear()
-            renderHistory()
             Toast.makeText(this, "已清空最近识别缓存", Toast.LENGTH_SHORT).show()
         }
 
-        if (intent?.getBooleanExtra("auto_start", false) == true) {
-            applyEntry()
-        }
-
-        lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.Default) { OcrEngine.ensureInit(applicationContext) }
-            } catch (_: Exception) {}
-            refreshUi()
-        }
+        ProjectionHolder.state.observe(this) { refreshUi() }
+        OcrA11yService.connection.observe(this) { refreshUi() }
+        OcrHistory.entries.observe(this, ::renderHistory)
     }
 
     override fun onResume() {
         super.onResume()
         refreshUi()
+        applyRecentsVisibility(swHideRecents.isChecked)
         applyEntry()
+    }
+
+    private fun applyRecentsVisibility(hidden: Boolean) {
+        try {
+            val manager = getSystemService(ActivityManager::class.java)
+            for (task in manager.appTasks) {
+                // 只调整由设置页启动的任务，截屏中转页始终隐藏。
+                val root = task.taskInfo?.baseIntent ?: continue
+                if (root.component != componentName) continue
+                val excluded = (root.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) != 0
+                if (excluded != hidden) task.setExcludeFromRecents(hidden)
+            }
+        } catch (e: RuntimeException) {
+            Log.w("QOCR-UI", "更新最近任务显示状态失败", e)
+        }
     }
 
     private fun refreshUi() {
@@ -216,24 +234,33 @@ class MainActivity : AppCompatActivity() {
         try {
             swBall.isChecked = Prefs.ballEnabled(this)
             swNotif.isChecked = Prefs.notifEnabled(this)
+            swHideRecents.isChecked = Prefs.hideFromRecents(this)
             swLineBreak.isChecked = Prefs.lineBreak(this)
             swHighRes.isChecked = Prefs.highResOcr(this)
         } finally {
             bindingUi = false
         }
 
-        val a11yOn = OcrA11yService.isEnabled(this)
+        val a11yEnabled = OcrA11yService.isEnabled(this)
+        val needsDisclosure = a11yEnabled && !Prefs.a11yDisclosureAccepted(this)
+        val a11yOn = a11yEnabled && !needsDisclosure && OcrA11yService.connected
         val overlayOn = Settings.canDrawOverlays(this)
         val projOn = ProjectionHolder.hasProjection()
         val tileOn = Prefs.tileEnabled(this)
 
-        styleBadge(badgeA11y, if (a11yOn) "已开启" else "去开启", ok = a11yOn, warn = !a11yOn && !projOn)
+        val accessibilityStatus = when {
+            needsDisclosure -> "确认用途"
+            a11yOn -> "已开启"
+            a11yEnabled -> "等待连接"
+            else -> "去开启"
+        }
+        styleBadge(badgeA11y, accessibilityStatus, ok = a11yOn, warn = !a11yOn && !projOn)
         styleBadge(badgeOverlay, if (overlayOn) "已开启" else "去授权", ok = overlayOn, warn = !overlayOn)
         styleBadge(
             badgeProjection,
             when {
-                projOn -> "已就绪"
-                ProjectionHolder.resultData != null -> "建立中"
+                projOn -> "已就绪 · 点此停止"
+                ProjectionHolder.state.value == ProjectionHolder.State.STARTING -> "建立中"
                 else -> "按需授权"
             },
             ok = projOn,
@@ -253,11 +280,11 @@ class MainActivity : AppCompatActivity() {
             a11yOn && overlayOn -> "状态就绪：无障碍静默截屏 + 悬浮层可用"
             projOn && overlayOn -> "状态就绪：录屏备用通道可用（系统保留一条通知）"
             !overlayOn && (a11yOn || projOn) -> "还差一步：请开启「悬浮窗权限」以显示选字面板"
-            ProjectionHolder.resultData != null -> "录屏授权：正在建立截屏能力…"
+            ProjectionHolder.state.value == ProjectionHolder.State.STARTING -> "录屏授权：正在建立截屏能力…"
+            needsDisclosure -> "请点「无障碍截屏」确认用途"
+            a11yEnabled -> "等待无障碍服务连接，若长时间无响应请重新开启服务"
             else -> "待配置：推荐开启「无障碍截屏」与「悬浮窗权限」"
         }
-
-        renderHistory()
     }
 
     private fun styleBadge(tv: TextView, label: String, ok: Boolean, warn: Boolean) {
@@ -278,8 +305,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderHistory() {
-        val entries = OcrHistory.list()
+    private fun renderHistory(entries: List<OcrHistory.Entry>) {
         if (entries.isEmpty()) {
             cardHistorySection.visibility = View.GONE
             historyContainer.removeAllViews()
@@ -398,7 +424,6 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            Prefs.setNotifEnabled(this, true)
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             refreshUi()
             return
@@ -406,21 +431,40 @@ class MainActivity : AppCompatActivity() {
         Prefs.setNotifEnabled(this, enabled)
         EntryCoordinator.sync(this)
         if (!enabled) {
-            if (!OcrA11yService.isEnabled(this) && ProjectionHolder.hasProjection()) {
+            if (ProjectionHolder.hasProjection()) {
                 Toast.makeText(
                     this,
-                    "通知入口已关闭；当前使用录屏备用通道，开启无障碍后可彻底隐藏通知",
+                    "通知入口已关闭，点「录屏备用通道」可停止投影",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
-                Toast.makeText(this, "已关闭通知栏入口，不再占用通知栏", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "已关闭应用通知入口", Toast.LENGTH_SHORT).show()
             }
         }
         refreshUi()
     }
 
     private fun requestProjection() {
+        if (ProjectionHolder.hasProjection()) {
+            ProjectionHolder.clearAll()
+            EntryCoordinator.sync(this)
+            return
+        }
+        if (ProjectionHolder.state.value == ProjectionHolder.State.STARTING) return
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            Toast.makeText(
+                this,
+                "找到「OCR快照」并开启；若提示受限，先到应用信息 → 高级设置 → 允许受限制的设置",
+                Toast.LENGTH_LONG
+            ).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+        }
     }
 }

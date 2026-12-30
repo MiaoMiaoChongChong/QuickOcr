@@ -3,7 +3,6 @@ package com.zcode.quickocr
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
-import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
@@ -14,29 +13,22 @@ import androidx.appcompat.app.AppCompatActivity
  */
 class ConsentActivity : AppCompatActivity() {
 
-    companion object { private const val TAG = "QOCR-Consent" }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val a11y = OcrA11yService.isEnabled(this)
-        Log.i(
-            TAG,
-            "QOCR onCreate savedState=${savedInstanceState != null} " +
-                "hasProj=${ProjectionHolder.hasProjection()} a11y=$a11y"
-        )
-        if (ProjectionHolder.hasProjection() || a11y) {
-            EntryCoordinator.triggerCapture(applicationContext, delayMs = 650L, fromBall = false)
-            finish()
-            return
-        }
         if (savedInstanceState != null) {
             finish()
             return
         }
-        Toast.makeText(this, "未检测到无障碍权限，请开启「OCR快照」后再点磁贴", Toast.LENGTH_LONG).show()
-        try {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        } catch (_: Exception) {}
+        val overlay = Settings.canDrawOverlays(this)
+        if (overlay && (ProjectionHolder.hasProjection() || OcrA11yService.canCapture(this))) {
+            EntryCoordinator.triggerCapture(applicationContext)
+        } else {
+            val message = if (overlay) "请在应用内确认无障碍截屏用途，或授权录屏" else "请先开启悬浮窗权限"
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            startActivity(Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            ))
+        }
         finish()
     }
 }

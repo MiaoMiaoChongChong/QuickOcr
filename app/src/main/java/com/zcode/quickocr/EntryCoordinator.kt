@@ -4,14 +4,13 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -22,19 +21,25 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * 入口协调器：接管悬浮球展示与全局截屏路由。
  *
- * - 关闭通知栏入口 + 已启用无障碍时，BallService 完全无需运行，不再占用任何通知；
+ * - 关闭应用通知入口且无障碍已就绪时，BallService 无需运行，也不再占用应用前台服务通知；
  * - 悬浮球带矢量图标、贴边自动吸附、位置记忆、闲置半透明缩边与按压动效。
  */
 object EntryCoordinator {
 
     private const val TAG = "QOCR-Coord"
-    private const val A11Y_BALL_DELAY_MS = 120L
+    private const val BALL_DELAY_MS = 120L
     private const val IDLE_DOCK_DELAY_MS = 2500L
     private const val IDLE_ALPHA = 0.42f
     private const val IDLE_SCALE = 0.86f
@@ -45,7 +50,8 @@ object EntryCoordinator {
     private var ballParams: WindowManager.LayoutParams? = null
     private var ballSizePx: Int = 0
     private var snapAnimator: ValueAnimator? = null
-    private var captureScheduled = false
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var captureJob: Job? = null
 
     private val idleDockRunnable = Runnable {
         ballView?.let { v ->
@@ -63,22 +69,15 @@ object EntryCoordinator {
     fun isBallVisible(): Boolean = ballView != null
 
     /** 在截屏瞬间暂时隐藏悬浮球，防止把悬浮球一起截进识别画面。 */
-    fun setBallTemporarilyHidden(hidden: Boolean) {
-        val apply = Runnable {
-            val v = ballView ?: return@Runnable
-            if (hidden) {
-                cancelIdleDock()
-                v.visibility = View.INVISIBLE
-            } else {
-                v.visibility = View.VISIBLE
-                wakeBall(pressed = false)
-                scheduleIdleDock()
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            apply.run()
+    private fun setBallTemporarilyHidden(hidden: Boolean) {
+        val v = ballView ?: return
+        if (hidden) {
+            cancelIdleDock()
+            v.visibility = View.INVISIBLE
         } else {
-            main.post(apply)
+            v.visibility = View.VISIBLE
+            wakeBall(pressed = false)
+            scheduleIdleDock()
         }
     }
 
@@ -88,7 +87,7 @@ object EntryCoordinator {
         val runSync = Runnable {
             val notifOn = Prefs.notifEnabled(appCtx)
             val ballOn = Prefs.ballEnabled(appCtx)
-            val a11yReady = OcrA11yService.isEnabled(appCtx) && OcrA11yService.connected
+            val a11yReady = OcrA11yService.canCapture(appCtx) && OcrA11yService.connected
 
             if (!notifOn && a11yReady && ProjectionHolder.hasProjection()) {
                 Log.i(TAG, "QOCR 无障碍已就绪且通知入口已关闭，释放冗余 MediaProjection")
@@ -111,6 +110,7 @@ object EntryCoordinator {
                 "QOCR sync ball=$ballOn notif=$notifOn a11yReady=$a11yReady " +
                     "hasProj=${ProjectionHolder.hasProjection()} needFgs=$needFgs svcRunning=${BallService.isRunning}"
             )
+            if (ProjectionHolder.state.value == ProjectionHolder.State.STARTING) return@Runnable
             if (needFgs) {
                 if (BallService.isRunning) {
                     BallService.refresh(appCtx)
@@ -128,64 +128,32 @@ object EntryCoordinator {
         }
     }
 
-    /** 统一截屏入口：优先无障碍静默截屏（不启动任何前台服务），否则走 MediaProjection 备用通道。 */
-    fun triggerCapture(context: Context, delayMs: Long = 650L, fromBall: Boolean = false) {
-        val appCtx = context.applicationContext
-        val runCapture = Runnable {
-            if (captureScheduled) {
-                Log.i(TAG, "QOCR capture already scheduled, skip (防抖)")
-            } else if (OcrA11yService.isEnabled(appCtx)) {
-                captureScheduled = true
-                setBallTemporarilyHidden(true)
-                val waitMs = if (fromBall) A11Y_BALL_DELAY_MS else delayMs
-                Log.i(TAG, "QOCR a11y capture scheduled in ${waitMs}ms")
-                main.postDelayed({
-                    captureScheduled = false
-                    val started = OcrA11yService.captureIfAvailable { bmp ->
-                        main.post {
-                            setBallTemporarilyHidden(false)
-                            if (bmp != null) {
-                                Log.i(TAG, "QOCR a11y frame grabbed")
-                                OverlayController.startCrop(appCtx, bmp)
-                            } else {
-                                Log.w(TAG, "QOCR a11y failed → projection fallback")
-                                fallbackOrToast(appCtx, delayMs)
-                            }
-                        }
-                    }
-                    if (!started) {
-                        setBallTemporarilyHidden(false)
-                        Log.w(TAG, "QOCR a11y not bound → projection fallback")
-                        fallbackOrToast(appCtx, delayMs)
-                    }
-                }, waitMs)
-            } else if (ProjectionHolder.hasProjection()) {
-                BallService.capture(appCtx, delayMs = if (fromBall) A11Y_BALL_DELAY_MS else delayMs)
-            } else {
-                Toast.makeText(
-                    appCtx,
-                    "请先开启无障碍权限，或点「录屏权限」授权",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+    /** 每次触发只尝试一次无障碍截屏，失败时直接使用已授权的投影。 */
+    fun triggerCapture(context: Context, fromBall: Boolean = false) {
+        if (captureJob?.isCompleted == false) return
+        val app = context.applicationContext
+        if (!Settings.canDrawOverlays(app)) {
+            Toast.makeText(app, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
+            return
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            runCapture.run()
-        } else {
-            main.post(runCapture)
+        captureJob = scope.launch {
+            setBallTemporarilyHidden(true)
+            try {
+                delay(if (fromBall) BALL_DELAY_MS else 650L)
+                val bitmap = OcrA11yService.captureIfAvailable() ?: ProjectionHolder.capture(app)
+                if (bitmap != null) {
+                    OverlayController.startCrop(app, bitmap)
+                } else {
+                    Toast.makeText(app, "截屏失败，请检查无障碍服务或重新授权录屏", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                setBallTemporarilyHidden(false)
+            }
         }
     }
 
-    private fun fallbackOrToast(appCtx: Context, delayMs: Long) {
-        if (ProjectionHolder.hasProjection()) {
-            BallService.capture(appCtx, delayMs = delayMs)
-        } else {
-            Toast.makeText(
-                appCtx,
-                "无障碍截屏失败，请确认无障碍服务已开启或重新切换开关",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+    fun cancelCapture() {
+        captureJob?.cancel()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -199,7 +167,13 @@ object EntryCoordinator {
         val size = (48 * dp).roundToInt()
         ballSizePx = size
 
-        val container = FrameLayout(appCtx).apply {
+        val container = object : FrameLayout(appCtx) {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                super.onConfigurationChanged(newConfig)
+                cancelSnapAnimator()
+                clampBallToBounds(appCtx)
+            }
+        }.apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(0xE63B7BFF.toInt())
@@ -297,7 +271,7 @@ object EntryCoordinator {
                         scheduleIdleDock()
                     } else {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        val ready = OcrA11yService.isEnabled(appCtx) || ProjectionHolder.hasProjection()
+                        val ready = OcrA11yService.canCapture(appCtx) || ProjectionHolder.hasProjection()
                         Log.i(TAG, "QOCR ball tap ready=$ready")
                         if (ready) {
                             triggerCapture(appCtx, fromBall = true)
@@ -419,14 +393,7 @@ object EntryCoordinator {
     }
 
     private fun getScreenBounds(windowManager: WindowManager): Pair<Int, Int> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = windowManager.maximumWindowMetrics.bounds
-            b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(dm)
-            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
-        }
+        val b = windowManager.maximumWindowMetrics.bounds
+        return b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
     }
 }

@@ -2,7 +2,6 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#FF0D0F14"
     android:clipToPadding="false"
     android:overScrollMode="never">
 
@@ -154,7 +153,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="推荐 · 一次开启长期有效，不占通知栏"
+                        android:text="主动触发时截屏；Android 可能显示隐私提醒"
                         android:textColor="#FF8B93A7"
                         android:textSize="12.5sp" />
                 </LinearLayout>
@@ -268,7 +267,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="未开无障碍时备用（Android 强制挂通知）"
+                        android:text="授权后可备用，再次点击可停止录屏"
                         android:textColor="#FF8B93A7"
                         android:textSize="12.5sp" />
                 </LinearLayout>
@@ -397,7 +396,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="关闭后彻底释放通知栏占用（配合无障碍）"
+                        android:text="关闭后不再显示应用入口通知（配合无障碍）"
                         android:textColor="#FF8B93A7"
                         android:textSize="12.5sp" />
                 </LinearLayout>
@@ -464,6 +463,55 @@
                     android:textColor="#FFCBD5E1"
                     android:textSize="12sp"
                     android:textStyle="bold" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginHorizontal="12dp"
+                android:background="#FF202633" />
+
+            <LinearLayout
+                android:id="@+id/rowHideRecents"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_row_ripple"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="12dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/hide_from_recents"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="15.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="@string/hide_from_recents_summary"
+                        android:textColor="#FF8B93A7"
+                        android:textSize="12.5sp" />
+                </LinearLayout>
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swHideRecents"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:contentDescription="@string/hide_from_recents"
+                    android:saveEnabled="false" />
             </LinearLayout>
         </LinearLayout>
 

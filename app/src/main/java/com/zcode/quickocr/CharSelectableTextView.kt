@@ -16,7 +16,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.widget.ScrollView
-import android.widget.TextView
+import androidx.appcompat.widget.AppCompatTextView
 import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -30,7 +30,7 @@ import kotlin.math.min
  * 水滴与 ActionMode 极易触发 BadTokenException 或在 MIUI/HyperOS 上失效），全部选区高亮与
  * 水滴手柄均在 Canvas 上自绘，并通过触摸与外部微调接口精确到单个字符。
  */
-class CharSelectableTextView(context: Context) : TextView(context) {
+class CharSelectableTextView(context: Context) : AppCompatTextView(context) {
 
     companion object {
         private const val MODE_NONE = 0

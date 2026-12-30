@@ -1,6 +1,7 @@
 package com.zcode.quickocr
 
 import android.app.Activity
+import android.app.NotificationManager
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Context
@@ -8,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.widget.Toast
+import androidx.core.content.edit
 import java.util.function.Consumer
 
 /**
@@ -23,8 +25,10 @@ object Prefs {
     private const val KEY_LINE_BREAK = "line_break_between_lines"
     private const val KEY_BALL_ENABLED = "ball_enabled"
     private const val KEY_NOTIF_ENABLED = "notif_enabled"
+    private const val KEY_HIDE_FROM_RECENTS = "hide_from_recents"
     private const val KEY_CHAR_SELECT_MODE = "char_select_mode"
     private const val KEY_HIGH_RES_OCR = "high_res_ocr"
+    private const val KEY_A11Y_DISCLOSURE_ACCEPTED = "a11y_disclosure_accepted"
     private const val KEY_BALL_ON_RIGHT = "ball_on_right"
     private const val KEY_BALL_Y_RATIO = "ball_y_ratio"
 
@@ -37,11 +41,18 @@ object Prefs {
         sp(c).edit().putBoolean(KEY_BALL_ENABLED, v).apply()
     }
 
-    /** 通知栏常驻入口开关，默认 true。 */
-    fun notifEnabled(c: Context): Boolean = sp(c).getBoolean(KEY_NOTIF_ENABLED, true)
+    /** 通知权限被拒绝时，避免为不可见的入口单独启动前台服务。 */
+    fun notifEnabled(c: Context): Boolean = sp(c).getBoolean(KEY_NOTIF_ENABLED, true) &&
+        c.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
     fun setNotifEnabled(c: Context, v: Boolean) {
         sp(c).edit().putBoolean(KEY_NOTIF_ENABLED, v).apply()
+    }
+
+    fun hideFromRecents(c: Context): Boolean = sp(c).getBoolean(KEY_HIDE_FROM_RECENTS, true)
+
+    fun setHideFromRecents(c: Context, hidden: Boolean) {
+        sp(c).edit { putBoolean(KEY_HIDE_FROM_RECENTS, hidden) }
     }
 
     /** 结果面板默认模式：true=逐字选择，false=按行勾选。 */
@@ -56,6 +67,13 @@ object Prefs {
 
     fun setHighResOcr(c: Context, v: Boolean) {
         sp(c).edit().putBoolean(KEY_HIGH_RES_OCR, v).apply()
+    }
+
+    fun a11yDisclosureAccepted(c: Context): Boolean =
+        sp(c).getBoolean(KEY_A11Y_DISCLOSURE_ACCEPTED, false)
+
+    fun setA11yDisclosureAccepted(c: Context, accepted: Boolean) {
+        sp(c).edit().putBoolean(KEY_A11Y_DISCLOSURE_ACCEPTED, accepted).apply()
     }
 
     /** 悬浮球停靠侧：false=左侧，true=右侧。 */
@@ -107,19 +125,20 @@ object Prefs {
             return
         }
         try {
-            val sbm = activity.getSystemService(Context.STATUS_BAR_SERVICE) as StatusBarManager
+            val sbm = activity.getSystemService(StatusBarManager::class.java)
             sbm.requestAddTileService(
                 component(activity),
                 "OCR框选",
                 Icon.createWithResource(activity, R.drawable.ic_tile),
                 activity.mainExecutor,
                 Consumer<Int> { result ->
-                    // StatusBarManager 的 TILE_ADD_REQUEST_RESULT_* 常量，部分为 @hide，这里用字面量
                     val msg = when (result) {
-                        2 -> "已加入下拉磁贴"
-                        1 -> "磁贴已在下拉中"
-                        3 -> "已取消，未加入"
-                        0 -> "未加入磁贴"
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "已加入下拉磁贴"
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "磁贴已在下拉中"
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED -> {
+                            setTileEnabled(activity, false)
+                            "已取消，未加入磁贴"
+                        }
                         else -> "系统未接受请求($result)，请下拉 → 编辑 → 应用快捷开关手动添加"
                     }
                     Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()

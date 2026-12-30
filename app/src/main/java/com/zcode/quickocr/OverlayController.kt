@@ -1,26 +1,21 @@
 package com.zcode.quickocr
 
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -39,6 +34,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,8 +42,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -61,41 +55,29 @@ object OverlayController {
     private const val TAB_LINE = 1
     private const val TAB_EDIT = 2
 
-    private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private var wm: WindowManager? = null
-    private var appCtx: Context? = null
     private var currentRoot: View? = null
     private var screenshot: Bitmap? = null
     private var cropView: CropView? = null
     private var cropImageView: ImageView? = null
     private var lastCropNormRect: RectF? = null
     private var ocrJob: Job? = null
-    private var sessionGen: Long = 0L
 
-    /** 由截屏服务调用（任意线程），内部切到主线程。 */
+    /** 在入口的主线程协程中接管截图，退出时同步关闭当前会话。 */
     fun startCrop(context: Context, bitmap: Bitmap) {
-        main.post {
-            val ctx = context.applicationContext
-            closeSession()
-            appCtx = ctx
-            screenshot = bitmap
-            wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            showCropInternal(ctx, bitmap, initialNormRect = null)
-        }
+        val ctx = context.applicationContext
+        closeSession()
+        screenshot = bitmap
+        showCropInternal(ctx, bitmap, initialNormRect = null)
     }
 
     /** 从主界面的内存历史记录直接打开结果面板，可继续逐字选择或复制。 */
     fun openFromHistory(context: Context, lines: List<String>) {
         if (lines.isEmpty()) return
-        main.post {
-            val ctx = context.applicationContext
-            closeSession()
-            appCtx = ctx
-            wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            showResult(ctx, lines, canRecrop = false)
-        }
+        val ctx = context.applicationContext
+        closeSession()
+        showResult(ctx, lines, canRecrop = false)
     }
 
     private fun showCropInternal(ctx: Context, bitmap: Bitmap, initialNormRect: RectF?) {
@@ -216,60 +198,38 @@ object OverlayController {
         val cv = cropView ?: return
         val shot = screenshot
         if (shot == null || shot.isRecycled) {
-            toast("截图已失效，请重新截取")
+            ctx.toast("截图已失效，请重新截取")
             closeSession()
             return
         }
-        val bounds = cv.imageBounds()
-        if (bounds.width() <= 0f || bounds.height() <= 0f) return
-        val scale = bounds.width() / shot.width.toFloat()
-        val l = ((cv.sel.left - bounds.left) / scale).toInt().coerceIn(0, shot.width - 1)
-        val t = ((cv.sel.top - bounds.top) / scale).toInt().coerceIn(0, shot.height - 1)
-        val r = ((cv.sel.right - bounds.left) / scale).toInt().coerceIn(l + 1, shot.width)
-        val b = ((cv.sel.bottom - bounds.top) / scale).toInt().coerceIn(t + 1, shot.height)
-
-        lastCropNormRect = RectF(
-            l / shot.width.toFloat(),
-            t / shot.height.toFloat(),
-            r / shot.width.toFloat(),
-            b / shot.height.toFloat()
+        if (ocrJob?.isCompleted == false) return
+        val norm = cv.normalizedSelection() ?: return
+        lastCropNormRect = norm
+        val left = (norm.left * shot.width).roundToInt().coerceIn(0, shot.width - 1)
+        val top = (norm.top * shot.height).roundToInt().coerceIn(0, shot.height - 1)
+        val region = Rect(
+            left, top,
+            (norm.right * shot.width).roundToInt().coerceIn(left + 1, shot.width),
+            (norm.bottom * shot.height).roundToInt().coerceIn(top + 1, shot.height)
         )
-
-        val crop = try {
-            Bitmap.createBitmap(shot, l, t, r - l, b - t)
-        } catch (e: Exception) {
-            toast("裁剪区域失败")
-            return
-        }
-
         onBusy(true)
-        val myGen = sessionGen
-        ocrJob?.cancel()
         ocrJob = scope.launch {
-            val res = try {
-                OcrEngine.ensureInit(ctx)
-                OcrEngine.detect(crop)
-            } catch (_: Exception) {
+            val lines = try {
+                OcrClient.recognize(ctx, shot, region)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("QOCR-Overlay", "识别失败", e)
                 null
-            } finally {
-                if (!crop.isRecycled) {
-                    crop.recycle()
-                }
             }
-            main.post {
-                if (myGen != sessionGen || currentRoot == null) return@post
-                if (res == null) {
-                    toast("识别失败")
-                    onBusy(false)
-                    return@post
-                }
-                val lines = OcrEngine.sortLines(res.textLines)
-                if (lines.isEmpty()) {
-                    toast("未识别到文字，可拖动选框重试")
+            withContext(Dispatchers.Main) {
+                if (screenshot !== shot || currentRoot == null) return@withContext
+                if (lines.isNullOrEmpty()) {
+                    ctx.toast(if (lines == null) "识别失败" else "未识别到文字，可拖动选框重试")
                     onBusy(false)
                 } else {
                     OcrHistory.add(lines)
-                    showResult(ctx, lines, canRecrop = screenshot?.isRecycled == false)
+                    showResult(ctx, lines, canRecrop = true)
                 }
             }
         }
@@ -329,7 +289,7 @@ object OverlayController {
                     if (shot != null && !shot.isRecycled) {
                         showCropInternal(ctx, shot, lastCropNormRect)
                     } else {
-                        toast("原截图已释放，请重新截屏")
+                        ctx.toast("原截图已释放，请重新截屏")
                     }
                 }
             }
@@ -503,7 +463,7 @@ object OverlayController {
                 row.setOnLongClickListener {
                     row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     copyText(ctx, lineText)
-                    toast("已复制：${lineText.take(20)}${if (lineText.length > 20) "…" else ""}")
+                    ctx.toast("已复制：${lineText.take(20)}${if (lineText.length > 20) "…" else ""}")
                     true
                 }
                 lineContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
@@ -512,7 +472,6 @@ object OverlayController {
                 checks.add(cb)
             }
         }
-        rebuildLineRows()
         lineScroll.addView(lineContainer)
         lineGroup.addView(lineScroll)
 
@@ -528,7 +487,6 @@ object OverlayController {
         // ---------------- 模式 2：快捷编辑纠错 ----------------
         val editGroup = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val editBox = EditText(ctx).apply {
-            setText(buildJoinedText(currentLines, withBreaks))
             setTextColor(Color.WHITE)
             setHintTextColor(0xFF6B7280.toInt())
             hint = "在此修改错别字后直接复制"
@@ -591,11 +549,13 @@ object OverlayController {
 
         fun syncEditsBackToLines() {
             val edited = editBox.text?.toString() ?: ""
+            if (edited == buildJoinedText(currentLines, withBreaks)) return
             val updated = edited.split('\n').filter { it.isNotEmpty() }
             currentLines = if (updated.isEmpty() && edited.isNotBlank()) listOf(edited) else updated
             titleTv.text = "识别结果 · ${currentLines.size} 行"
             charView.setTextPreservingSelection(buildJoinedText(currentLines, withBreaks), null)
-            rebuildLineRows()
+            lineContainer.removeAllViews()
+            checks.clear()
         }
 
         fun styleTab(tab: TextView, selected: Boolean) {
@@ -605,6 +565,7 @@ object OverlayController {
         }
 
         fun applyTabUi() {
+            if (activeTab == TAB_LINE && checks.isEmpty()) rebuildLineRows()
             charGroup.visibility = if (activeTab == TAB_CHAR) View.VISIBLE else View.GONE
             lineGroup.visibility = if (activeTab == TAB_LINE) View.VISIBLE else View.GONE
             editGroup.visibility = if (activeTab == TAB_EDIT) View.VISIBLE else View.GONE
@@ -655,7 +616,6 @@ object OverlayController {
             charView.setTextPreservingSelection(newText) { off ->
                 remapOffsetBetweenBreakModes(currentLines, off, prev, checked)
             }
-            editBox.setText(newText)
         }
 
         btnAll.setOnClickListener {
@@ -676,21 +636,21 @@ object OverlayController {
             if (activeTab == TAB_CHAR) {
                 val sel = charView.getSelectedText()
                 if (sel.isEmpty()) {
-                    toast("先划选文字，或点击起点与终点字符")
+                    ctx.toast("先划选文字，或点击起点与终点字符")
                 } else {
                     it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     copyText(ctx, sel)
-                    toast("已复制 ${sel.length} 字")
+                    ctx.toast("已复制 ${sel.length} 字")
                     closeSession()
                 }
             } else if (activeTab == TAB_LINE) {
                 val sel = currentLines.filterIndexed { i, _ -> checks[i].isChecked }
                 if (sel.isEmpty()) {
-                    toast("先勾选文字，或点「全选」")
+                    ctx.toast("先勾选文字，或点「全选」")
                 } else {
                     it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     copyText(ctx, sel.joinToString(if (withBreaks) "\n" else ""))
-                    toast("已复制 ${sel.size} 行")
+                    ctx.toast("已复制 ${sel.size} 行")
                     closeSession()
                 }
             }
@@ -701,16 +661,16 @@ object OverlayController {
             if (activeTab == TAB_EDIT) {
                 val edited = editBox.text?.toString() ?: ""
                 if (edited.isEmpty()) {
-                    toast("当前内容为空")
+                    ctx.toast("当前内容为空")
                 } else {
                     copyText(ctx, edited)
-                    toast("已复制 ${edited.length} 字")
+                    ctx.toast("已复制 ${edited.length} 字")
                     closeSession()
                 }
             } else {
                 val full = buildJoinedText(currentLines, withBreaks)
                 copyText(ctx, full)
-                toast(if (activeTab == TAB_CHAR) "已复制全部 ${full.length} 字" else "已复制全部 ${currentLines.size} 行")
+                ctx.toast(if (activeTab == TAB_CHAR) "已复制全部 ${full.length} 字" else "已复制全部 ${currentLines.size} 行")
                 closeSession()
             }
         }
@@ -812,7 +772,19 @@ object OverlayController {
             params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
         }
-        wm?.addView(v, params)
+        if (!Settings.canDrawOverlays(content.context)) {
+            content.context.toast("请先开启悬浮窗权限")
+            closeSession()
+            return
+        }
+        try {
+            v.context.getSystemService(WindowManager::class.java).addView(v, params)
+        } catch (e: RuntimeException) {
+            Log.e("QOCR-Overlay", "悬浮窗显示失败", e)
+            content.context.toast("无法显示选区，请检查悬浮窗权限")
+            closeSession()
+            return
+        }
         currentRoot = v
         v.isFocusableInTouchMode = true
         v.requestFocus()
@@ -834,22 +806,24 @@ object OverlayController {
         if (v != null) {
             hideIme(v.context, v)
             try {
-                wm?.removeView(v)
+                v.context.getSystemService(WindowManager::class.java).removeView(v)
             } catch (_: Exception) {}
         }
     }
 
     /** 彻底结束本次识别会话：取消后台任务、移除视图并回收全屏截图 Bitmap。 */
-    private fun closeSession() {
-        sessionGen++
-        ocrJob?.cancel()
+    fun closeSession() {
+        val job = ocrJob
+        job?.cancel()
         ocrJob = null
+        OcrClient.close()
         dismissOverlayWindowOnly()
         val shot = screenshot
         screenshot = null
         lastCropNormRect = null
-        if (shot != null && !shot.isRecycled) {
-            shot.recycle()
+        if (shot != null) {
+            // 等待后台选区复制与发送完成，避免在读取时回收原图。
+            if (job == null) shot.recycle() else job.invokeOnCompletion { shot.recycle() }
         }
     }
 
@@ -891,9 +865,9 @@ object OverlayController {
                 MotionEvent.ACTION_DOWN -> {
                     startX = ev.rawX
                     startY = ev.rawY
-                    val edge = 48f * resources.displayMetrics.density
-                    fromEdge = startX < edge ||
-                        startX > resources.displayMetrics.widthPixels - edge
+                    val edge = 16f * resources.displayMetrics.density
+                    fromEdge = (ev.x < edge || ev.x > width - edge) &&
+                        cropView?.hitsSelection(ev.x, ev.y) != true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (fromEdge) {
@@ -918,34 +892,22 @@ object OverlayController {
         cm.setPrimaryClip(ClipData.newPlainText("ocr", text))
     }
 
-    private fun toast(msg: String) {
-        main.post {
-            appCtx?.let { Toast.makeText(it, msg, Toast.LENGTH_SHORT).show() }
-        }
+    private fun Context.toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun getTopSafeInset(ctx: Context): Int {
         val wmSys = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val ins = wmSys.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
-            )
-            if (ins.top > 0) return ins.top
-        }
-        val resId = ctx.resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (resId > 0) ctx.resources.getDimensionPixelSize(resId)
-        else (28 * ctx.resources.displayMetrics.density).roundToInt()
+        return wmSys.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+        ).top
     }
 
     private fun getBottomSafeInset(ctx: Context): Int {
         val wmSys = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val ins = wmSys.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.navigationBars()
-            )
-            if (ins.bottom > 0) return ins.bottom
-        }
-        return (20 * ctx.resources.displayMetrics.density).roundToInt()
+        return wmSys.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.navigationBars()
+        ).bottom
     }
 
     private fun bigButton(ctx: Context, label: String, bg: Int, small: Boolean = false): TextView {
@@ -1000,281 +962,6 @@ object OverlayController {
                 0f, 0f, 0f, 0f
             )
             if (strokePx > 0) setStroke(strokePx, strokeColor)
-        }
-    }
-
-    /** 冻结画面上的精密选区视图：L 型角标 + 四边微调杠 + 拖拽三分网格与像素尺寸气泡。 */
-    private class CropView(
-        context: Context,
-        val bitmap: Bitmap,
-        private val initialNormRect: RectF? = null
-    ) : View(context) {
-
-        val sel = RectF()
-        private var mode = 0
-        private var isDragging = false
-        private var downX = 0f
-        private var downY = 0f
-        private var offX = 0f
-        private var offY = 0f
-        private var locked = false
-
-        private val dp = resources.displayMetrics.density
-        private val dim = Paint().apply { color = 0x73000000 }
-        private val clear = Paint().apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-        }
-        private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0xCCFFFFFF.toInt()
-            strokeWidth = 1.2f * dp
-        }
-        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x44FFFFFF
-            strokeWidth = 1f * dp
-        }
-        private val handleShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x66000000
-            strokeWidth = 5.5f * dp
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0xFF4F8CFF.toInt()
-            strokeWidth = 3.5f * dp
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val edgeBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.WHITE
-            strokeWidth = 3f * dp
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xCC141720.toInt()
-            style = Paint.Style.FILL
-        }
-        private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 11.5f * dp
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        private val touchSlop = 32f * dp
-
-        fun setLocked(l: Boolean) {
-            locked = l
-        }
-
-        fun selectFullImage() {
-            val b = imageBounds()
-            sel.set(b)
-            isDragging = false
-            invalidate()
-        }
-
-        fun imageBounds(): RectF {
-            val vw = width.toFloat()
-            val vh = height.toFloat()
-            val scale = min(vw / bitmap.width, vh / bitmap.height)
-            val dw = bitmap.width * scale
-            val dh = bitmap.height * scale
-            return RectF((vw - dw) / 2f, (vh - dh) / 2f, (vw + dw) / 2f, (vh + dh) / 2f)
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-            super.onSizeChanged(w, h, ow, oh)
-            if (sel.isEmpty) {
-                val b = imageBounds()
-                val bw = b.width()
-                val bh = b.height()
-                val norm = initialNormRect
-                if (norm != null) {
-                    sel.set(
-                        b.left + bw * norm.left.coerceIn(0f, 0.95f),
-                        b.top + bh * norm.top.coerceIn(0f, 0.95f),
-                        b.left + bw * norm.right.coerceIn(0.05f, 1f),
-                        b.top + bh * norm.bottom.coerceIn(0.05f, 1f)
-                    )
-                } else {
-                    sel.set(
-                        b.left + bw * 0.1f,
-                        b.top + bh * 0.18f,
-                        b.right - bw * 0.1f,
-                        b.top + bh * 0.55f
-                    )
-                }
-            }
-        }
-
-        private fun hitTest(x: Float, y: Float): Int {
-            val nearL = abs(x - sel.left) <= touchSlop
-            val nearR = abs(x - sel.right) <= touchSlop
-            val nearT = abs(y - sel.top) <= touchSlop
-            val nearB = abs(y - sel.bottom) <= touchSlop
-            if (nearL && nearT) return 6
-            if (nearR && nearT) return 7
-            if (nearL && nearB) return 8
-            if (nearR && nearB) return 9
-            val inV = x >= sel.left - touchSlop && x <= sel.right + touchSlop
-            val inH = y >= sel.top - touchSlop && y <= sel.bottom + touchSlop
-            if (nearL && inH) return 2
-            if (nearR && inH) return 3
-            if (nearT && inV) return 4
-            if (nearB && inV) return 5
-            if (sel.contains(x, y)) return 1
-            return 0
-        }
-
-        @SuppressLint("ClickableViewAccessibility")
-        override fun onTouchEvent(e: MotionEvent): Boolean {
-            if (locked) return true
-            val x = e.x
-            val y = e.y
-            val b = imageBounds()
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = x
-                    downY = y
-                    mode = hitTest(x, y)
-                    isDragging = true
-                    if (mode == 0) sel.set(x, y, x, y)
-                    if (mode == 1) {
-                        offX = x - sel.left
-                        offY = y - sel.top
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (mode == 1) {
-                        val curW = sel.width()
-                        val curH = sel.height()
-                        val nl = (x - offX).coerceIn(b.left, (b.right - curW).coerceAtLeast(b.left))
-                        val nt = (y - offY).coerceIn(b.top, (b.bottom - curH).coerceAtLeast(b.top))
-                        sel.set(nl, nt, nl + curW, nt + curH)
-                        invalidate()
-                        return true
-                    }
-                    when (mode) {
-                        0 -> sel.set(min(x, downX), min(y, downY), max(x, downX), max(y, downY))
-                        2 -> sel.left = x
-                        3 -> sel.right = x
-                        4 -> sel.top = y
-                        5 -> sel.bottom = y
-                        6 -> { sel.left = x; sel.top = y }
-                        7 -> { sel.right = x; sel.top = y }
-                        8 -> { sel.left = x; sel.bottom = y }
-                        9 -> { sel.right = x; sel.bottom = y }
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    isDragging = false
-                }
-            }
-
-            if (mode != 1) {
-                if (sel.left < b.left) sel.left = b.left
-                if (sel.top < b.top) sel.top = b.top
-                if (sel.right > b.right) sel.right = b.right
-                if (sel.bottom > b.bottom) sel.bottom = b.bottom
-                if (sel.left > sel.right) { val t = sel.left; sel.left = sel.right; sel.right = t }
-                if (sel.top > sel.bottom) { val t = sel.top; sel.top = sel.bottom; sel.bottom = t }
-
-                val minSize = min(48f * dp, min(b.width(), b.height()))
-                if (sel.width() < minSize) {
-                    when (mode) {
-                        2, 6, 8 -> sel.left = (sel.right - minSize).coerceAtLeast(b.left)
-                        3, 7, 9 -> sel.right = (sel.left + minSize).coerceAtMost(b.right)
-                        0 -> if (x < downX) {
-                            sel.left = (sel.right - minSize).coerceAtLeast(b.left)
-                        } else {
-                            sel.right = (sel.left + minSize).coerceAtMost(b.right)
-                        }
-                        else -> sel.left = (sel.right - minSize).coerceAtLeast(b.left)
-                    }
-                }
-                if (sel.height() < minSize) {
-                    when (mode) {
-                        4, 6, 7 -> sel.top = (sel.bottom - minSize).coerceAtLeast(b.top)
-                        5, 8, 9 -> sel.bottom = (sel.top + minSize).coerceAtMost(b.bottom)
-                        0 -> if (y < downY) {
-                            sel.top = (sel.bottom - minSize).coerceAtLeast(b.top)
-                        } else {
-                            sel.bottom = (sel.top + minSize).coerceAtMost(b.bottom)
-                        }
-                        else -> sel.top = (sel.bottom - minSize).coerceAtLeast(b.top)
-                    }
-                }
-            }
-            invalidate()
-            return true
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val sc = canvas.saveLayer(null, null)
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dim)
-            canvas.drawRect(sel, clear)
-            canvas.restoreToCount(sc)
-
-            canvas.drawRect(sel, border)
-
-            if (isDragging && sel.width() > 60f * dp && sel.height() > 60f * dp) {
-                val thirdW = sel.width() / 3f
-                val thirdH = sel.height() / 3f
-                canvas.drawLine(sel.left + thirdW, sel.top, sel.left + thirdW, sel.bottom, gridPaint)
-                canvas.drawLine(sel.left + 2f * thirdW, sel.top, sel.left + 2f * thirdW, sel.bottom, gridPaint)
-                canvas.drawLine(sel.left, sel.top + thirdH, sel.right, sel.top + thirdH, gridPaint)
-                canvas.drawLine(sel.left, sel.top + 2f * thirdH, sel.right, sel.top + 2f * thirdH, gridPaint)
-            }
-
-            // 四边中点拖动条
-            val barHalf = min(11f * dp, min(sel.width(), sel.height()) * 0.25f)
-            if (barHalf > 3f * dp) {
-                val midX = sel.centerX()
-                val midY = sel.centerY()
-                canvas.drawLine(midX - barHalf, sel.top, midX + barHalf, sel.top, edgeBarPaint)
-                canvas.drawLine(midX - barHalf, sel.bottom, midX + barHalf, sel.bottom, edgeBarPaint)
-                canvas.drawLine(sel.left, midY - barHalf, sel.left, midY + barHalf, edgeBarPaint)
-                canvas.drawLine(sel.right, midY - barHalf, sel.right, midY + barHalf, edgeBarPaint)
-            }
-
-            // 四角 L 型精准直角标尺（底影 + 主色亮线）
-            val arm = min(20f * dp, min(sel.width(), sel.height()) * 0.35f)
-            drawCornerBracket(canvas, sel.left, sel.top, arm, arm)
-            drawCornerBracket(canvas, sel.right, sel.top, -arm, arm)
-            drawCornerBracket(canvas, sel.left, sel.bottom, arm, -arm)
-            drawCornerBracket(canvas, sel.right, sel.bottom, -arm, -arm)
-
-            // 拖拽时显示像素尺寸胶囊
-            if (isDragging) {
-                val b = imageBounds()
-                if (b.width() > 0f) {
-                    val scale = b.width() / bitmap.width.toFloat()
-                    val pxW = (sel.width() / scale).roundToInt().coerceAtLeast(1)
-                    val pxH = (sel.height() / scale).roundToInt().coerceAtLeast(1)
-                    val label = "$pxW × $pxH"
-                    val tw = badgeTextPaint.measureText(label)
-                    val padH = 8f * dp
-                    val padV = 4f * dp
-                    val bw = tw + padH * 2f
-                    val bh = 22f * dp
-                    val bx = sel.left.coerceIn(8f * dp, (width - bw - 8f * dp).coerceAtLeast(8f * dp))
-                    val by = if (sel.top > bh + 18f * dp) sel.top - bh - 8f * dp else sel.top + 8f * dp
-                    val r = RectF(bx, by, bx + bw, by + bh)
-                    canvas.drawRoundRect(r, 8f * dp, 8f * dp, badgeBgPaint)
-                    canvas.drawText(label, bx + padH, by + bh - padV - 2f * dp, badgeTextPaint)
-                }
-            }
-        }
-
-        private fun drawCornerBracket(canvas: Canvas, cx: Float, cy: Float, dx: Float, dy: Float) {
-            canvas.drawLine(cx, cy + dy, cx, cy, handleShadowPaint)
-            canvas.drawLine(cx, cy, cx + dx, cy, handleShadowPaint)
-            canvas.drawLine(cx, cy + dy, cx, cy, handlePaint)
-            canvas.drawLine(cx, cy, cx + dx, cy, handlePaint)
         }
     }
 }

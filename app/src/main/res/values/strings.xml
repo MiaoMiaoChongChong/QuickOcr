@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OCR快照</string>
-    <string name="a11y_desc">OCR快照 使用无障碍接口截取屏幕，仅用于你主动触发的框选识别；不读取界面文字、不监听输入、不上传任何数据。</string>
+    <string name="tile_name">OCR框选</string>
+    <string name="hide_from_recents">隐藏最近任务</string>
+    <string name="hide_from_recents_summary">减少上划误清，点桌面图标可重新打开设置</string>
+    <string name="a11y_desc">OCR快照只在你主动点击悬浮球、通知栏入口或 OCR 磁贴后调用系统截屏，并在设备本地识别文字。截图仅在识别会话中保留，最近最多五条识别结果只保存在内存中，可手动清空，应用进程结束后清除。此服务不读取界面控件文字、不监听输入、不上传画面。Android 可能在服务开启一段时间后显示系统隐私提醒。</string>
+    <string name="a11y_disclosure_title">无障碍截屏说明</string>
+    <string name="a11y_disclosure_message">开启后，OCR快照会在你主动点击悬浮球、通知栏入口或下拉磁贴时调用系统截取屏幕，并在设备本地识别你框选的文字。截图只在识别会话中保留，最近最多五条识别结果只保存在内存中，可手动清空，应用进程结束后清除。此服务不读取界面控件文字、不监听输入，也不上传屏幕内容。Android 可能在服务开启一段时间后显示系统隐私提醒。</string>
+    <string name="a11y_disclosure_continue">同意并继续</string>
 </resources>
